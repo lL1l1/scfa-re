@@ -1,0 +1,161 @@
+name: Release to FAF
+
+# Builds the 64-bit engine from a release tag of the upstream repository (Draiget/scfa-re) with the toolchain pinned
+# there, and uploads it to FAF's API as ForgedAlliance.exe for a featured mod. Rolling back is running this again
+# with the previous tag.
+#
+# The exe is never kept as a build artifact or attached to a release of this repository: players get it only
+# through the FAF client, as with FAForever/FA-Binary-Patches.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag, for example 2026.12.004"
+        required: true
+        type: string
+      modName:
+        description: "Featured mod that gets the exe"
+        required: true
+        default: fafdevelop
+        type: choice
+        options:
+          - fafdevelop
+          - fafbeta
+      upload:
+        description: "Upload to FAF (off: build and check only)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: faf-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: Draiget/scfa-re
+  TAG: ${{ inputs.tag }}
+  MOD_NAME: ${{ inputs.modName }}
+  # As upstream's release workflow (.github/workflows/nightly-release.yml there).
+  LLVM_VERSION: "22.1.7"
+  PYTHON_VERSION: "3.14"
+
+jobs:
+  release:
+    environment: deploy
+    runs-on: windows-2022
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the tag is an upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$TAG" in
+            *[!0-9A-Za-z.-]* | "") echo "::error::Not a release tag: '$TAG'"; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/upstream"
+          gh release download "$TAG" -R "$UPSTREAM" -D "$RUNNER_TEMP/upstream" -p release.json -p player-notes.md -p SHA256SUMS.txt
+          python - "$RUNNER_TEMP/upstream/release.json" <<'EOF'
+          import json, os, sys
+          manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+          tag, mod = os.environ["TAG"], os.environ["MOD_NAME"]
+          if manifest.get("tag") != tag:
+              sys.exit(f"::error::release.json is for {manifest.get('tag')}, not {tag}")
+          channel = manifest.get("channel")
+          if mod == "fafdevelop" and channel != "faf-develop":
+              print(f"::warning::{tag} is a '{channel}' release, not one marked for FAF Develop")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"RELEASE_COMMIT={manifest['commit']}\n")
+              versions = manifest.get("faf_game_versions") or {}
+              env.write(f"FAF_GAME_VERSIONS={json.dumps(versions, separators=(',', ':'))}\n")
+          EOF
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Check the tag is the release's commit
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$RELEASE_COMMIT" ]; then
+            echo "::error::Tag $TAG is at $head, but its release.json names $RELEASE_COMMIT"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install LLVM and ninja
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP/LLVM-$env:LLVM_VERSION-win64.exe"
+          Invoke-WebRequest "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/LLVM-$env:LLVM_VERSION-win64.exe" -OutFile $exe
+          Start-Process -FilePath $exe -ArgumentList "/S", "/D=C:\llvm-$env:LLVM_VERSION" -Wait
+          "LLVM_ROOT=C:\llvm-$env:LLVM_VERSION" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          python -m pip install --disable-pip-version-check ninja pillow numpy
+
+      # The FAF Lua fixes (scfa-lua.nx2) aren't shipped to FAF, so the build uses the tag's own data and nothing else.
+      - name: Build the 64-bit engine
+        shell: pwsh
+        run: |
+          cmake --preset clang-x64-release "-DSCFA_EXPECT_VERSION=$env:TAG" -DSCFA_UI_TEXTURES=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build --preset clang-x64-release --target scfa_main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Name it ForgedAlliance.exe
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp build/clang-x64-release/src/main_x64.exe "$RUNNER_TEMP/out/ForgedAlliance.exe"
+          built=$(sha256sum "$RUNNER_TEMP/out/ForgedAlliance.exe" | cut -d' ' -f1)
+          upstream=$(grep ' main_x64.exe$' "$RUNNER_TEMP/upstream/SHA256SUMS.txt" | cut -d' ' -f1 || true)
+          echo "BUILT_SHA256=$built" >> "$GITHUB_ENV"
+          {
+            echo "### $TAG for $MOD_NAME"
+            echo ""
+            echo "| | SHA-256 |"
+            echo "|---|---|"
+            echo "| Built here | \`$built\` |"
+            echo "| Upstream release's main_x64.exe | \`${upstream:-not listed}\` |"
+            echo ""
+            echo "FAF game versions: \`$FAF_GAME_VERSIONS\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload to FAF
+        if: inputs.upload
+        env:
+          API_KEY: ${{ secrets.apiKey }}
+        run: |
+          if [ -z "$API_KEY" ]; then
+            echo "::error::The deploy environment has no apiKey secret"
+            exit 1
+          fi
+          curl -f -sS -X POST "https://api.faforever.com/exe/upload" \
+            -F "modName=$MOD_NAME" -F "apiKey=$API_KEY" -F "file=@$RUNNER_TEMP/out/ForgedAlliance.exe"
+
+      # Records what went out, with the upstream release's player notes. The exe is not attached.
+      - name: Record the release
+        if: inputs.upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Engine [$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG) for \`$MOD_NAME\`, built from \`$RELEASE_COMMIT\`."
+            echo ""
+            echo "ForgedAlliance.exe SHA-256: \`$BUILT_SHA256\`"
+            echo ""
+            cat "$RUNNER_TEMP/upstream/player-notes.md" 2>/dev/null || true
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "${MOD_NAME}_${TAG}_${GITHUB_RUN_NUMBER}" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG on $MOD_NAME" --notes-file "$RUNNER_TEMP/notes.md"
